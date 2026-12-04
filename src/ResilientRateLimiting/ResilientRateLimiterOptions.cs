@@ -47,8 +47,8 @@ public sealed record ResilientRateLimiterOptions
     /// <remarks>
     /// Default: 2. Must be at least 1; there is no upper limit. A value of 1 starts recovery mode after one
     /// let-through permit. Ignored unless <see cref="FailureBehavior"/> is
-    /// <see cref="StoreFailureBehavior.LocalFallback"/> and a fallback limiter is used, but checked by
-    /// <see cref="Validate"/> whatever the <see cref="FailureBehavior"/>.
+    /// <see cref="StoreFailureBehavior.LocalFallback"/>, but checked by <see cref="Validate"/> whatever the
+    /// <see cref="FailureBehavior"/>.
     /// </remarks>
     public int FallbackPermitsBeforeRecovery { get; init; } = 2;
 
