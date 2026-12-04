@@ -160,7 +160,7 @@ From `samples/ResilientRateLimiting.Samples.Web/Program.cs`
 
 **Meaning.** How long your fallback limiter needs to go from fully used back to fully available, with no traffic. It drives three things:
 
-- **Recovery mode.** After the store answers again following an outage, the limiter stays in [recovery mode](01-concepts.md#recovery-mode) for this long, checking the local counter first (the recovery gate) before it trusts the store's own count again. This stops a client getting a second allowance right after the outage ends.
+- **Recovery mode.** After the store answers again following an outage in which the fallback let through at least [`FallbackPermitsBeforeRecovery`](#fallbackpermitsbeforerecovery) permits, the limiter stays in [recovery mode](01-concepts.md#recovery-mode) for this long, checking the local counter first (the recovery gate) before it trusts the store's own count again. This stops a client getting a second allowance right after the outage ends.
 - **Warm retention.** An idle partition keeps [warm fallback state](01-concepts.md#warm-fallback-state) for this long, or for `MaxWarmRetention`, whichever is shorter.
 - **The degraded Retry-After estimate.** When a degraded path answers with no Retry-After value of its own, the library estimates one from this value (or, if it is zero, from `BreakDuration`).
 
@@ -187,13 +187,39 @@ From `samples/ResilientRateLimiting.Samples.Web/Program.cs`
 | Custom limiter | the time from fully used to fully available, with no traffic |
 | Concurrency limiter | not allowed as a fallback — see [The fallback limiter](#the-fallback-limiter) |
 
-**Too large** (for example, minutes typed where seconds were meant). Every degraded Retry-After estimate tells clients to wait for that whole time, and after each outage the limiter stays in the stricter, per-replica recovery mode for just as long.
+**Too large** (for example, minutes typed where seconds were meant). Every degraded Retry-After estimate tells clients to wait for that whole time, and after an outage that starts recovery mode the limiter stays in the stricter, per-replica recovery mode for just as long.
 
 **Too small** (for example, one sliding-window segment instead of the whole window). Recovery mode ends before the fallback limiter has genuinely refilled, so a client can get part of a second allowance right after an outage — the exact problem recovery mode exists to prevent — and warm state is released earlier than it should be.
 
 **The one-day bound.** [`Validate()`](03-api-reference.md#limiter-options-validate) rejects any value above [`MaxFallbackRecoveryTime`](03-api-reference.md#maxfallbackrecoverytime) (one day), for **every** `FailureBehavior`, not only `LocalFallback` — because the degraded Retry-After estimate reads this value no matter which behaviour is chosen. A value that large almost always means a unit mistake (hours or days typed where minutes were meant), and would otherwise tell clients to wait for days. See [Choosing a window length](01-concepts.md#choosing-a-window-length) for why a window that long is a poor fit for this library at all, even where `Validate()` accepts it.
 
 **Valid range.** Greater than zero when `FailureBehavior` is `LocalFallback`. At most one day, whatever the `FailureBehavior`.
+
+### `FallbackPermitsBeforeRecovery`
+
+**Meaning.** How many permits the fallback limiter may let through, per replica and per partition, within the last `FallbackRecoveryTime`, before [recovery mode](01-concepts.md#recovery-mode) starts. Recovery mode starts at the first store answer after that many permits got through. Only allowed fallback requests count, each with its permit count; rejected ones do not. A store answer does not reset the count: permits drop out only when they are older than `FallbackRecoveryTime`. [Recovery after an outage](01-concepts.md#recovery-after-an-outage) explains the full rule. The value only matters with `LocalFallback`; `FailOpen` and `FailClosed` have no recovery mode.
+
+**Think of it as a tolerance.** The value answers one question: *how many extra permits per replica, per partition and per `FallbackRecoveryTime` do you accept without correction?* Up to `FallbackPermitsBeforeRecovery − 1` permits can go over the limit this way, on each replica, and recovery mode never takes them back. As soon as the fallback has let through `FallbackPermitsBeforeRecovery` permits within the window, the next store answer starts recovery mode, and recovery mode corrects the overshoot as before.
+
+**Default.** 2 — a **starting point**. It is the smallest value that does not start recovery mode after a single one-permit request, and it is safe for small limits: at most 1 extra permit per replica, partition and window. With 1, recovery mode starts after one allowed fallback permit. A request that asks for `FallbackPermitsBeforeRecovery` or more permits counts with all of them, so it starts recovery mode on its own.
+
+**Why not 1.** A store call can be too slow even when the store is healthy, most often on replicas with little CPU, where such timeouts come in small groups. Each one lets one or two requests through the fallback. With 1, each of them starts a full `FallbackRecoveryTime` of recovery mode. Near or over the limit the local counter is full, so recovery mode then rejects requests that the store would allow: clients get 429 responses with the source tag `Recovery` that they should not get.
+
+**How to choose it.** The library cannot choose it for you, because it does not know your limit (a `RateLimiter` cannot be asked for it). The right value depends on:
+
+- **The limit.** One extra permit on a limit of 5 is a lot; ten extra permits on a limit of 10,000 is nothing.
+- **The number of replicas.** Each replica counts on its own, so the uncorrected overshoot for one partition can reach (number of replicas) × (`FallbackPermitsBeforeRecovery` − 1) per window.
+- **Traffic per partition per replica.** A partition with heavy traffic lets more requests through during a short store problem, so it reaches the value sooner.
+- **`FallbackRecoveryTime`.** A longer window collects permits for longer, so it reaches the value more often, and each recovery mode it starts also lasts longer.
+- **CPU per replica.** Small replicas see more slow store calls on a healthy store, so they need more tolerance to avoid wrong rejections.
+
+A way to decide: take the overshoot you can accept per partition and window, divide it by the number of replicas, round down, and add 1. For example, you accept 10 extra permits and run 4 replicas: 10 ÷ 4 = 2.5, rounded down 2, plus 1 gives 3. Check: (3 − 1) × 4 = 8, which is not more than 10.
+
+**Too low.** Recovery mode starts after one or two slow store calls on a healthy store, and near the limit it rejects requests the store would allow. Watch for 429 responses with the source tag `Recovery` while the store had no real outage.
+
+**Too high.** Overshoot up to `FallbackPermitsBeforeRecovery − 1` per replica, partition and window is never corrected. A real outage or a store that keeps failing and answering ("flapping") still starts recovery mode once the value is reached, but a short one that stays below it does not.
+
+**Valid range.** At least 1. There is no upper limit: any large value is your choice. A large value costs no memory, because the library keeps one entry per allowed fallback request inside the window, never one per unit of this value. `Validate()` checks the value whatever the `FailureBehavior`.
 
 ### `MaxWarmRetention`
 

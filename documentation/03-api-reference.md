@@ -11,7 +11,7 @@ A note on numbers: every default value on this page is a **starting point**, not
 - [Packages and namespaces](#packages-and-namespaces) — which type is in which package
 - [Wrapping a limiter](#wrapping-a-limiter) — `ResilientRateLimiter`, `WithResilience`, `ResilientRateLimitPartition.Get`
 - [Store connection](#store-connection) — `StoreHealth`, `StoreHealthOptions`
-- [Per-limiter settings](#per-limiter-settings) — `ResilientRateLimiterOptions`, `FallbackRecoveryTime`, `StoreFailureBehavior`
+- [Per-limiter settings](#per-limiter-settings) — `ResilientRateLimiterOptions`, `FallbackRecoveryTime`, `FallbackPermitsBeforeRecovery`, `StoreFailureBehavior`
 - [Sizing](#sizing) — `LocalBudget.ForReplicas`
 - [Reading results](#reading-results) — `ResilientRateLimitLease`, `LeaseSource`
 - [ASP.NET Core](#aspnet-core) — `UseResilientDefaults`, `AddResilientRateLimiting`, `WithLogging`
@@ -130,7 +130,7 @@ From `samples/ResilientRateLimiting.Samples.Console/Scenarios.cs`
 
 **What it is.** The method you call for every request. It is inherited from `RateLimiter` as `ValueTask<RateLimitLease> AcquireAsync(int permitCount = 1, CancellationToken cancellationToken = default)`; the wrapper supplies its behaviour. The steps are:
 
-1. **Recovery gate.** If the limiter is in [recovery mode](01-concepts.md#recovery-mode) (the store came back after an outage a short time ago), the request is first charged to the local counter. If the local counter refuses, the request is rejected at once, without a store call, with the source `Recovery`.
+1. **Recovery gate.** If the limiter is in [recovery mode](01-concepts.md#recovery-mode) (the store answered again a short time ago, after the fallback let through at least [`FallbackPermitsBeforeRecovery`](#fallbackpermitsbeforerecovery) permits within `FallbackRecoveryTime`), the request is first charged to the local counter. If the local counter refuses, the request is rejected at once, without a store call, with the source `Recovery`.
 2. **Store call.** The wrapper asks the primary limiter, through the circuit breaker, and waits at most `StoreHealthOptions.StoreTimeout`. If the store answers in time, its answer is used, allowed or rejected, with the source `Distributed`. A rejection by the store is a normal answer, not a failure. With `LocalFallback`, an allowed request is also charged to the fallback limiter, so that it stays warm.
 3. **Fallback path.** If the store call fails (it throws a store failure, takes longer than `StoreTimeout`, or the breaker is open), the wrapper reports the failure to `OnStoreFailure` and to the metrics, then answers from the path set by `FailureBehavior`: the fallback limiter (`LocalFallback`), always allow (`FailOpen`), or always reject (`FailClosed`).
 
@@ -688,6 +688,7 @@ BreakerSamplingDuration must be at least 500 ms.
 | `FailureBehavior` | `StoreFailureBehavior` | `LocalFallback` | Which path answers when the store fails. See [`StoreFailureBehavior`](#storefailurebehavior). | `LocalFallback`, `FailOpen`, `FailClosed`. |
 | `FallbackRecoveryTime` | `TimeSpan` | zero (not set) | How long the fallback limiter needs to refill completely. See [`FallbackRecoveryTime`](#fallbackrecoverytime). | With `LocalFallback`: required, greater than zero. With every behaviour: at most `MaxFallbackRecoveryTime` (1 day). |
 | `MaxWarmRetention` | `TimeSpan` | 2 minutes | The longest time an idle partition keeps its [warm fallback state](01-concepts.md#warm-fallback-state). The real time is this or `FallbackRecoveryTime`, whichever is shorter. See [warm retention](01-concepts.md#warm-retention). | Greater than zero. |
+| `FallbackPermitsBeforeRecovery` | `int` | 2 | How many permits the fallback limiter may let through, per replica and partition, within `FallbackRecoveryTime` before the next store answer starts [recovery mode](01-concepts.md#recovery-mode). See [`FallbackPermitsBeforeRecovery`](#fallbackpermitsbeforerecovery). | At least 1. No upper limit. |
 | `PolicyName` | `string` | `"default"` | The value of the `policy` tag on every metric of this limiter. | One short, fixed name per policy, for example the group of endpoints it protects. Never a value that changes per request. |
 | `TagMetricsByPartitionKey` | `bool` | `false` | Adds a `partition_key` tag to the lease metric. | `true` only for keys with a small, fixed set of values. |
 | `PartitionKey` | `string?` | `null` | The value used for the `partition_key` tag, only when `TagMetricsByPartitionKey` is `true`. `ResilientRateLimitPartition.Get` fills it with each key while it is `null`. | Leave `null` in almost all cases. |
@@ -705,6 +706,7 @@ var options = new ResilientRateLimiterOptions
     PolicyName = "orders-api",
     TagMetricsByPartitionKey = false,
     MaxAddedRetryDelay = TimeSpan.FromSeconds(60),
+    FallbackPermitsBeforeRecovery = 2,
 };
 ```
 
@@ -740,7 +742,7 @@ From `samples/ResilientRateLimiting.Samples.Console/Scenarios.cs`
 
 **What it drives.**
 
-- **Recovery mode.** When the store answers again after an outage, the limiter stays in [recovery mode](01-concepts.md#recovery-mode) for this long, and asks the local counter first. This stops clients from getting a second allowance right after the outage (see [Recovery after an outage](01-concepts.md#recovery-after-an-outage)).
+- **Recovery mode.** When the store answers again after an outage in which the fallback let through at least [`FallbackPermitsBeforeRecovery`](#fallbackpermitsbeforerecovery) permits, the limiter stays in [recovery mode](01-concepts.md#recovery-mode) for this long, and asks the local counter first. This stops clients from getting a second allowance right after the outage (see [Recovery after an outage](01-concepts.md#recovery-after-an-outage)).
 - **Warm retention.** An idle partition keeps warm state for this long, or for `MaxWarmRetention` if that is shorter.
 - **The degraded Retry-After estimate.** When the store has failed and the limiter that answered gives no Retry-After value of its own (for example with `FailClosed`, where no limiter answers at all, or with a fallback that adds none), the library uses this value as its estimate. If it is zero (allowed with `FailOpen` and `FailClosed`), the estimate uses `StoreHealthOptions.BreakDuration` instead. A built-in `FixedWindowRateLimiter` fallback does give its own value (the time to its next window), and then that value is used. A `Recovery` refusal is different: the local fallback limiter is what answers it, so it carries that limiter's own value the same way a `LocalFallback` answer does.
 
@@ -813,7 +815,7 @@ From `samples/ResilientRateLimiting.Samples.Console/Scenarios.cs`
 
 **Common mistakes.**
 
-- **Too large** (for example minutes typed where seconds were meant). Clients are told to wait far too long in Retry-After, and after each outage the limiter stays in recovery mode, with the stricter per-replica limit, for that whole time.
+- **Too large** (for example minutes typed where seconds were meant). Clients are told to wait far too long in Retry-After, and after an outage that starts recovery mode the limiter stays in recovery mode, with the stricter per-replica limit, for that whole time.
 - **Too small** (for example one sliding-window segment instead of the whole window). Recovery mode ends before the local counter has really refilled, so clients can get part of a second allowance after an outage, and warm state is released too early.
 - **Copying the value from another policy** that uses a different window.
 
@@ -834,6 +836,33 @@ From `samples/ResilientRateLimiting.Samples.Console/Scenarios.cs`
 
 **See also.** [`FallbackRecoveryTime`](#fallbackrecoverytime), [`ResilientRateLimiterOptions.Validate()`](#limiter-options-validate).
 
+<a id="fallbackpermitsbeforerecovery"></a>
+### `ResilientRateLimiterOptions.FallbackPermitsBeforeRecovery`
+
+**What it is.** `public int FallbackPermitsBeforeRecovery { get; init; }`, default 2. How many permits the fallback limiter may let through, per replica and partition, within the last `FallbackRecoveryTime`, before [recovery mode](01-concepts.md#recovery-mode) starts. Recovery mode starts at the first store answer after the count is reached. It is a tolerance: the overshoot that recovery mode never corrects stays below this value, per replica, per partition, per `FallbackRecoveryTime`.
+
+**Why it exists.** A single slow store call, on an otherwise healthy store, lets one request through the fallback. Without this option, that one request would start a full recovery mode, and near the limit recovery mode rejects requests the store would allow. See [Recovery after an outage](01-concepts.md#recovery-after-an-outage).
+
+**When you use it.** Only with `FailureBehavior = LocalFallback`. With `FailOpen` or `FailClosed` there is no recovery mode, so the value is ignored. `Validate()` still checks it whatever the `FailureBehavior`.
+
+**How permits are counted.**
+
+- Only fallback requests that were allowed count, each with its permit count. Rejected fallback requests do not count.
+- A store answer does not reset the count. Permits drop out only when they are older than `FallbackRecoveryTime`.
+- A request that entered the fallback before the store answer that started recovery mode does not count.
+- Each replica and each partition counts on its own.
+
+**Parameters / valid values.** An `int`, at least 1. There is no upper limit: the library does not know your limits, so a large value is your choice. A large value costs no memory, because the library keeps one entry per allowed fallback request inside the window, not one per permit of this value. `1` starts recovery mode after one allowed fallback permit.
+
+**Example.** The [every-property example](#limiter-options) above sets it to the default, `FallbackPermitsBeforeRecovery = 2`.
+
+**Common mistakes.**
+
+- **Setting 0 to mean "never".** `Validate()` rejects 0. To make recovery mode very rare, use a large value; to have no recovery mode at all, use `FailOpen` or `FailClosed`.
+- **Thinking the value is shared by all replicas.** Each replica counts on its own. With 4 replicas and a value of 5, up to 4 × 4 = 16 extra permits per partition and window can go uncorrected.
+
+**See also.** [`FallbackRecoveryTime`](#fallbackrecoverytime), [04-configuration.md](04-configuration.md#fallbackpermitsbeforerecovery).
+
 <a id="limiter-options-validate"></a>
 ### `ResilientRateLimiterOptions.Validate()`
 
@@ -842,7 +871,8 @@ From `samples/ResilientRateLimiting.Samples.Console/Scenarios.cs`
 - `MaxWarmRetention` is greater than zero;
 - `FallbackRecoveryTime` is greater than zero when `FailureBehavior` is `LocalFallback`;
 - `FallbackRecoveryTime` is at most one day, whatever the `FailureBehavior`;
-- `MaxAddedRetryDelay` is not negative.
+- `MaxAddedRetryDelay` is not negative;
+- `FallbackPermitsBeforeRecovery` is at least 1, whatever the `FailureBehavior`.
 
 The constructor, `WithResilience`, and (at the first request for each key) `ResilientRateLimitPartition.Get` call it for you.
 
@@ -906,6 +936,7 @@ var options = new ResilientRateLimiterOptions
     PolicyName = "orders-api",
     TagMetricsByPartitionKey = false,
     MaxAddedRetryDelay = TimeSpan.FromSeconds(60),
+    FallbackPermitsBeforeRecovery = 2,
 };
 ```
 
@@ -1105,7 +1136,7 @@ From `samples/ResilientRateLimiting.Samples.Console/Scenarios.cs`
 | `LocalFallback` | The store failed (error, timeout or open breaker), `FailureBehavior` is `LocalFallback`, and the local fallback limiter answered. | either | Treat it as a normal answer. Many of these in a row mean an outage: alert on the metric. |
 | `FailOpen` | The store failed and `FailureBehavior` is `FailOpen`. | always allowed | Nothing. Know that no limit applied to this request. |
 | `FailClosed` | The store failed and `FailureBehavior` is `FailClosed`. | always rejected | Retry after the Retry-After time. The request was refused because the store is down, not because the client used too much. |
-| `Recovery` | The store answered again after an outage a short time ago ([recovery mode](01-concepts.md#recovery-mode)), and the local counter refused the request before the store was asked. Only with `LocalFallback`. | always rejected | Retry after the Retry-After time. The client used its share during the outage. |
+| `Recovery` | The store answered again a short time ago, after the fallback let through at least [`FallbackPermitsBeforeRecovery`](#fallbackpermitsbeforerecovery) permits within `FallbackRecoveryTime` ([recovery mode](01-concepts.md#recovery-mode)), and the local counter refused the request before the store was asked. Only with `LocalFallback`. | always rejected | Retry after the Retry-After time. The client used its share during the outage. |
 
 A lease from `AttemptAcquire` has no source at all (see [`AttemptAcquire`](#attemptacquire)).
 

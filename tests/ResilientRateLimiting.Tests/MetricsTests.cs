@@ -206,7 +206,7 @@ public class MetricsTests
         var policy = Guid.NewGuid().ToString();
         var clock = new FakeTimeProvider();
         using var recorder = new Recorder();
-        var options = Options(policy);
+        var options = Options(policy) with { FallbackPermitsBeforeRecovery = 1 };
         var storeOptions = new StoreHealthOptions
         {
             FailuresBeforeOpen = 2,

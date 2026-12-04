@@ -328,13 +328,25 @@ When warm state is released, the partition can be removed. If the same client co
 
 **What goes wrong without recovery handling.** Right after the outage, clients can get close to a second allowance within the same window: one from the local fallback, and one from Redis.
 
-**What the library does.** When the store answers again after a fallback, the limiter enters [recovery mode](#recovery-mode) for `FallbackRecoveryTime`. In recovery mode, each request is first charged to the local counter (the **recovery gate**):
+**What the library does.** When the store answers again, and the fallback let through at least [`FallbackPermitsBeforeRecovery`](#fallback-permits-before-recovery) permits (2 by default, a **starting point**) within the last `FallbackRecoveryTime`, the limiter enters [recovery mode](#recovery-mode) for `FallbackRecoveryTime`. In recovery mode, each request is first charged to the local counter (the **recovery gate**):
 
 - If the local counter refuses, the request is rejected at once, without a store call. The lease has the source tag `Recovery`. It is not tagged `LocalFallback`, because the store did not fail: the store is up, and the local counter decided.
 - If the local counter allows, the store is asked as usual, and the store's answer is used. The request is not charged to the local counter twice.
 - If the request needs more permits than the local counter can ever grant, the store decides alone. The gate exists to stop the overshoot after an outage, not to replace the store.
 
 After `FallbackRecoveryTime`, recovery mode ends and only the store decides again. Recovery mode exists only with `LocalFallback`; `FailOpen` and `FailClosed` never enter it.
+
+**Why not after every fallback.** A single store call can be too slow even when the store is healthy, for example on a replica with little CPU. Then the fallback answers that one request, and the store answers the next one. If that request asks for one permit, it can go over the limit by at most one permit (an **overshoot** of one). But recovery mode would last a full `FallbackRecoveryTime`, and near the limit the local counter is often full. So recovery mode would reject requests that the store would allow. One permit of overshoot does not justify a whole window of rejections. That is why the library waits until the fallback has let through `FallbackPermitsBeforeRecovery` permits. A request that asks for `FallbackPermitsBeforeRecovery` or more permits counts with all of them, so it starts recovery mode on its own.
+
+**How the permits are counted.** Each [replica](#replica) counts on its own, and each [partition](#partition) counts on its own.
+
+- Only permits the fallback **let through** count. A request that asks for 3 permits counts as 3. Requests the fallback rejected do not count: they cause no overshoot.
+- Only permits from the last `FallbackRecoveryTime` count. Older ones drop out by age.
+- A store answer does not reset the count. So a store that fails and answers again and again (it "flaps") still starts recovery mode once the short failures add up.
+- A request that is still waiting for the fallback when the store answers and recovery mode starts does not count. That outage has already started its recovery mode.
+- Fallbacks during recovery mode count too. If enough of them let permits through, the next store answer starts recovery mode again, for a new full `FallbackRecoveryTime`.
+
+**What this costs.** Without recovery mode, the overshoot that is never corrected stays below `FallbackPermitsBeforeRecovery`, per replica, per partition, per `FallbackRecoveryTime`. With the default of 2, that is at most 1 extra permit. [04-configuration.md](04-configuration.md#fallbackpermitsbeforerecovery) explains how to choose the value.
 
 **Why you must set `FallbackRecoveryTime`.** It is the time the fallback limiter needs to refill completely: the window length for a fixed or sliding window, or the time to refill a token bucket from empty. The library cannot read it from the fallback limiter, because the `RateLimiter` base class has no property for it. So `FallbackRecoveryTime` is required with `LocalFallback`, and a value above one day is rejected as a likely unit mistake. [04-configuration.md](04-configuration.md) shows how to compute it for each kind of limiter.
 
@@ -456,6 +468,10 @@ The share of store calls that must fail, within the [breaker sampling duration](
 
 The in-memory window or token-bucket limiter that answers during an outage with [local fallback](#local-fallback). It also keeps [warm fallback state](#warm-fallback-state). Never a `ConcurrencyLimiter`.
 
+### Fallback permits before recovery
+
+`ResilientRateLimiterOptions.FallbackPermitsBeforeRecovery`: how many permits the [fallback limiter](#fallback-limiter) may let through, per replica and partition, within the [fallback recovery time](#fallback-recovery-time) before the next store answer starts [recovery mode](#recovery-mode). 2 by default, at least 1, no upper limit. Rejected fallback requests do not count. See [Recovery after an outage](#recovery-after-an-outage).
+
 ### Fallback recovery time
 
 `ResilientRateLimiterOptions.FallbackRecoveryTime`: how long the [fallback limiter](#fallback-limiter) needs to refill completely. It sets the length of [recovery mode](#recovery-mode) and the degraded Retry-After estimate. Required with `LocalFallback`; at most one day.
@@ -530,7 +546,7 @@ A component that decides whether a request may go ahead, by counting requests ag
 
 ### Recovery mode
 
-A period of [fallback recovery time](#fallback-recovery-time) after the store answers again following a fallback. The local counter is asked first (the recovery gate); its refusals have the source tag `Recovery`.
+A period of [fallback recovery time](#fallback-recovery-time) that starts when the store answers and the fallback let through at least [fallback permits before recovery](#fallback-permits-before-recovery) permits within the last fallback recovery time. The local counter is asked first (the recovery gate); its refusals have the source tag `Recovery`.
 
 ### Redis
 

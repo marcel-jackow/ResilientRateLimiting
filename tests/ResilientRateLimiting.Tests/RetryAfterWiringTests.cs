@@ -144,7 +144,7 @@ public class RetryAfterWiringTests
     public async Task A_recovery_refusal_gets_the_degraded_jittered_local_value()
     {
         var clock = new FakeTimeProvider();
-        var options = Options();
+        var options = Options() with { FallbackPermitsBeforeRecovery = 1 };
         using var primary = new FakeRateLimiter(permitLimit: 1000).FailTimes(2, new InvalidDataException("blip"));
         using var fallback = new FakeRateLimiter(permitLimit: 1) { RetryAfter = TimeSpan.FromSeconds(30) };
         using var limiter = new ResilientRateLimiter(primary, fallback, options, new StoreHealth(StoreOptions(), clock), clock);

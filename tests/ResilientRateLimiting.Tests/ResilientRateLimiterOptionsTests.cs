@@ -127,4 +127,31 @@ public class ResilientRateLimiterOptionsTests
     {
         Assert.Equal(TimeSpan.FromDays(1), ResilientRateLimiterOptions.MaxFallbackRecoveryTime);
     }
+
+    [Fact]
+    public void FallbackPermitsBeforeRecovery_defaults_to_two() =>
+        Assert.Equal(2, new ResilientRateLimiterOptions().FallbackPermitsBeforeRecovery);
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public void FallbackPermitsBeforeRecovery_below_one_is_rejected(int value)
+    {
+        var error = Assert.Throws<InvalidOperationException>(() => (Valid() with { FallbackPermitsBeforeRecovery = value }).Validate());
+        Assert.Contains(nameof(ResilientRateLimiterOptions.FallbackPermitsBeforeRecovery), error.Message);
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(int.MaxValue)]
+    public void FallbackPermitsBeforeRecovery_has_no_upper_limit(int value) =>
+        (Valid() with { FallbackPermitsBeforeRecovery = value }).Validate();
+
+    [Fact]
+    public void FallbackPermitsBeforeRecovery_is_checked_for_fail_open_too() =>
+        Assert.Throws<InvalidOperationException>(() => (Valid() with
+        {
+            FailureBehavior = StoreFailureBehavior.FailOpen,
+            FallbackPermitsBeforeRecovery = 0,
+        }).Validate());
 }

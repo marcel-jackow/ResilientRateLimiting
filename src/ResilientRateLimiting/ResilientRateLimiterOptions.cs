@@ -39,6 +39,19 @@ public sealed record ResilientRateLimiterOptions
     /// <remarks>Default: 60 seconds. Must not be negative.</remarks>
     public TimeSpan MaxAddedRetryDelay { get; init; } = TimeSpan.FromSeconds(60);
 
+    /// <summary>
+    /// How many permits the fallback limiter may let through per replica and partition within
+    /// <see cref="FallbackRecoveryTime"/> before recovery mode starts. It is a tolerance: overshoot that is
+    /// never corrected stays below this value.
+    /// </summary>
+    /// <remarks>
+    /// Default: 2. Must be at least 1; there is no upper limit. A value of 1 starts recovery mode after one
+    /// let-through permit. Ignored unless <see cref="FailureBehavior"/> is
+    /// <see cref="StoreFailureBehavior.LocalFallback"/>, but checked by <see cref="Validate"/> whatever the
+    /// <see cref="FailureBehavior"/>.
+    /// </remarks>
+    public int FallbackPermitsBeforeRecovery { get; init; } = 2;
+
     /// <summary>Throws when the configuration is incomplete or contradictory. Reports every violated rule, not just the first.</summary>
     /// <exception cref="InvalidOperationException">The configuration cannot be used. The message lists every violated rule, one per line.</exception>
     public void Validate()
@@ -68,6 +81,11 @@ public sealed record ResilientRateLimiterOptions
         if (MaxAddedRetryDelay < TimeSpan.Zero)
         {
             (errors ??= []).Add($"{nameof(MaxAddedRetryDelay)} must not be negative.");
+        }
+
+        if (FallbackPermitsBeforeRecovery < 1)
+        {
+            (errors ??= []).Add($"{nameof(FallbackPermitsBeforeRecovery)} must be at least 1.");
         }
 
         if (errors is not null)

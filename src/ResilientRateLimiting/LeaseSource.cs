@@ -16,6 +16,6 @@ public enum LeaseSource
     /// <summary>The store failed and the configured behaviour was to reject the request.</summary>
     FailClosed,
 
-    /// <summary>After an outage, the store did not count the requests replicas served locally. So for <see cref="ResilientRateLimiterOptions.FallbackRecoveryTime"/>, the local counter is asked first, and a refusal here stops a client from getting a second allowance: once from the local fallback during the outage, and once from the store right after it.</summary>
+    /// <summary>Recovery mode is on: the store answered again after the fallback let through at least <see cref="ResilientRateLimiterOptions.FallbackPermitsBeforeRecovery"/> permits within <see cref="ResilientRateLimiterOptions.FallbackRecoveryTime"/>. The store did not count the requests replicas served locally. So for <see cref="ResilientRateLimiterOptions.FallbackRecoveryTime"/>, the local counter is asked first, and a refusal here stops a client from getting a second allowance: once from the local fallback during the outage, and once from the store right after it.</summary>
     Recovery,
 }
