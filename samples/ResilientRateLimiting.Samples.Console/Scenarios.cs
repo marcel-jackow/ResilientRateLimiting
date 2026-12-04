@@ -557,6 +557,7 @@ internal static class Scenarios
             PolicyName = "orders-api",
             TagMetricsByPartitionKey = false,
             MaxAddedRetryDelay = TimeSpan.FromSeconds(60),
+            FallbackPermitsBeforeRecovery = 2,
         };
         // end-snippet
 
