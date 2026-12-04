@@ -437,6 +437,43 @@ public class RecoveryThresholdTests
         Assert.True(await InRecovery(limiter, primary));
     }
 
+    [Fact]
+    public async Task A_fallback_allowed_after_one_recovery_time_of_waiting_still_counts()
+    {
+        var clock = new FakeTimeProvider();
+        using var primary = new FakeRateLimiter();
+        using var fallback = new OpenOrShutLimiter();
+        using var limiter = new ResilientRateLimiter(primary, fallback, Options(2), new StoreHealth(StoreOptions(), clock), clock);
+        var cancellationToken = TestContext.Current.CancellationToken;
+
+        var hang = fallback.HangNextCall();
+        primary.FailTimes(1, new InvalidDataException("blip"));
+        var slow = limiter.AcquireAsync(1, cancellationToken).AsTask();
+
+        while (fallback.Calls < 1)
+        {
+            await Task.Delay(1, cancellationToken);
+        }
+
+        // Entered at 0 s, allowed at 12 s: waited longer than one recovery time.
+        clock.Advance(TimeSpan.FromSeconds(12));
+        hang.SetResult();
+
+        using (var late = await slow)
+        {
+            Assert.True(late.IsAcquired);
+        }
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await AllowedFallback(limiter, primary);
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await StoreAnswer(limiter);
+
+        fallback.Open = false;
+        Assert.True(await InRecovery(limiter, primary));
+    }
+
     /// <summary>Grants any permit count while open and refuses every one while shut, so permit sums can pass <see cref="int.MaxValue"/>. Can hold one call until the test releases it.</summary>
     private sealed class OpenOrShutLimiter : RateLimiter
     {
