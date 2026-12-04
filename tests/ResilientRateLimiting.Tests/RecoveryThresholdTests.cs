@@ -330,7 +330,7 @@ public class RecoveryThresholdTests
     }
 
     [Fact]
-    public async Task Huge_N_never_arms_and_huge_permit_counts_do_not_overflow()
+    public async Task A_huge_N_arms_only_once_the_sum_passes_int_MaxValue()
     {
         const int Half = int.MaxValue / 2;
         var clock = new FakeTimeProvider();
@@ -355,7 +355,7 @@ public class RecoveryThresholdTests
     }
 
     [Fact]
-    public async Task Concurrent_fallbacks_around_one_store_answer_arm_one_window()
+    public async Task Concurrent_store_answers_after_one_outage_arm_one_window()
     {
         var clock = new FakeTimeProvider();
         using var primary = new FakeRateLimiter().AlwaysFail(new InvalidDataException("down"));
@@ -397,10 +397,59 @@ public class RecoveryThresholdTests
         Assert.False(await InRecovery(limiter, primary));
     }
 
-    /// <summary>Grants any permit count while open and refuses every one while shut, so permit sums can pass <see cref="int.MaxValue"/>.</summary>
+    [Fact]
+    public async Task A_fallback_that_entered_one_recovery_time_ago_is_not_counted()
+    {
+        var clock = new FakeTimeProvider();
+        using var primary = new FakeRateLimiter();
+        using var fallback = new OpenOrShutLimiter();
+        using var limiter = new ResilientRateLimiter(primary, fallback, Options(2), new StoreHealth(StoreOptions(), clock), clock);
+        var cancellationToken = TestContext.Current.CancellationToken;
+
+        // The slow request enters the fallback at 0 s and hangs there.
+        var hang = fallback.HangNextCall();
+        primary.FailTimes(1, new InvalidDataException("blip"));
+        var slow = limiter.AcquireAsync(1, cancellationToken).AsTask();
+
+        while (fallback.Calls < 1)
+        {
+            await Task.Delay(1, cancellationToken);
+        }
+
+        clock.Advance(TimeSpan.FromSeconds(9));
+        await AllowedFallback(limiter, primary);
+
+        // Completes at 10 s, recorded after the younger permit from 9 s.
+        clock.Advance(TimeSpan.FromSeconds(1));
+        hang.SetResult();
+
+        using (var late = await slow)
+        {
+            Assert.True(late.IsAcquired);
+            Assert.Equal(LeaseSource.LocalFallback, SourceOf(late));
+        }
+
+        await StoreAnswer(limiter);
+
+        fallback.Open = false;
+        Assert.False(await InRecovery(limiter, primary));
+    }
+
+    /// <summary>Grants any permit count while open and refuses every one while shut, so permit sums can pass <see cref="int.MaxValue"/>. Can hold one call until the test releases it.</summary>
     private sealed class OpenOrShutLimiter : RateLimiter
     {
         private volatile bool _open = true;
+        private TaskCompletionSource? _nextCallHang;
+        private int _calls;
+
+        public int Calls => Volatile.Read(ref _calls);
+
+        public TaskCompletionSource HangNextCall()
+        {
+            var hang = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Volatile.Write(ref _nextCallHang, hang);
+            return hang;
+        }
 
         public bool Open
         {
@@ -414,8 +463,17 @@ public class RecoveryThresholdTests
 
         protected override RateLimitLease AttemptAcquireCore(int permitCount) => new Lease(_open);
 
-        protected override ValueTask<RateLimitLease> AcquireAsyncCore(int permitCount, CancellationToken cancellationToken) =>
-            ValueTask.FromResult<RateLimitLease>(new Lease(_open));
+        protected override async ValueTask<RateLimitLease> AcquireAsyncCore(int permitCount, CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _calls);
+
+            if (Interlocked.Exchange(ref _nextCallHang, null) is { } hang)
+            {
+                await hang.Task.WaitAsync(cancellationToken);
+            }
+
+            return new Lease(_open);
+        }
 
         private sealed class Lease(bool acquired) : RateLimitLease
         {

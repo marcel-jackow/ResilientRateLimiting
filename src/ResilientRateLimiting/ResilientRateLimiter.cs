@@ -279,10 +279,10 @@ public sealed class ResilientRateLimiter : RateLimiter
         return armedAt != long.MinValue && _timeProvider.GetElapsedTime(armedAt) < _recoveryTime;
     }
 
-    /// <summary>Notes permits the fallback let through. Ignored when the request entered the fallback before recovery last started.</summary>
+    /// <summary>Notes permits the fallback let through. Ignored when the request entered the fallback before recovery last started, or longer ago than the recovery time.</summary>
     private void RecordFallbackPermits(long enteredAt, int permitCount)
     {
-        if (permitCount <= 0)
+        if (permitCount <= 0 || _timeProvider.GetElapsedTime(enteredAt) >= _recoveryTime)
         {
             return;
         }
@@ -294,8 +294,8 @@ public sealed class ResilientRateLimiter : RateLimiter
                 return;
             }
 
+            DropExpiredFallbackPermits();
             _fallbackPermits ??= new Queue<(long EnteredAt, int Permits)>();
-            DropExpiredFallbackPermits(_fallbackPermits);
             _fallbackPermits.Enqueue((enteredAt, permitCount));
             Interlocked.Exchange(ref _fallbackPermitSum, _fallbackPermitSum + permitCount);
         }
@@ -312,12 +312,7 @@ public sealed class ResilientRateLimiter : RateLimiter
 
         lock (_fallbackPermitsLock)
         {
-            if (_fallbackPermits is not { } permits)
-            {
-                return;
-            }
-
-            DropExpiredFallbackPermits(permits);
+            DropExpiredFallbackPermits();
 
             if (_fallbackPermitSum < _permitsBeforeRecovery)
             {
@@ -325,18 +320,28 @@ public sealed class ResilientRateLimiter : RateLimiter
             }
 
             Interlocked.Exchange(ref _recoveryArmedAt, _timeProvider.GetTimestamp());
-            permits.Clear();
+            _fallbackPermits = null;
             Interlocked.Exchange(ref _fallbackPermitSum, 0);
         }
     }
 
-    /// <summary>Caller holds the lock.</summary>
-    private void DropExpiredFallbackPermits(Queue<(long EnteredAt, int Permits)> permits)
+    /// <summary>Caller holds the lock. Releases the queue once it is empty.</summary>
+    private void DropExpiredFallbackPermits()
     {
+        if (_fallbackPermits is not { } permits)
+        {
+            return;
+        }
+
         while (permits.TryPeek(out var oldest) && _timeProvider.GetElapsedTime(oldest.EnteredAt) >= _recoveryTime)
         {
             permits.Dequeue();
             Interlocked.Exchange(ref _fallbackPermitSum, _fallbackPermitSum - oldest.Permits);
+        }
+
+        if (permits.Count == 0)
+        {
+            _fallbackPermits = null;
         }
     }
 
