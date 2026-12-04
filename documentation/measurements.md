@@ -80,6 +80,40 @@ The exception message was "The message timed out in the backlog attempting to se
 
 **Measured:** while Redis cannot be reached, every call waits about 5 seconds (the Redis client's default timeout) and then throws. Nothing remembers that Redis is down, so the next call waits again. This is the behaviour `ResilientRateLimiting` replaces with a short store timeout, a circuit breaker and a chosen outage behaviour.
 
+## ResilientRateLimiting while Redis stops
+
+This section answers the question the previous one leads to: with `ResilientRateLimiting` in front of the same kind of Redis limiter, and with the library's default settings, how long does a request wait when Redis stops?
+
+Setup (2026-10-21, the same 20-processor machine as above): a small program outside this repository (a .NET 10 console app in the session scratchpad) that references this repository's `ResilientRateLimiting` project, `RedisRateLimiting` 1.2.1 and StackExchange.Redis 2.9.11 with its default settings.
+
+- One `ResilientRateLimiter`: a `RedisSlidingWindowRateLimiter` (30 per 10 seconds) as the primary, a `FixedWindowRateLimiter` (10 per 10 seconds) as the local fallback, and `new StoreHealthOptions()` unchanged: `StoreTimeout` 20 ms, `FailuresBeforeOpen` 5, `BreakDuration` 5 seconds.
+- A `redis:7-alpine` container (Redis 7.4.11) answers three calls. Then the program stops it with `docker stop -t 0` and times twenty more `AcquireAsync(1)` calls.
+- Three runs on each operating system, each with a fresh container: Windows 10.0.26300 with .NET 10.0.13, and Ubuntu 24.04 in WSL 2 on the same machine with .NET 10.0.6.
+
+| Operating system | Run | Calls 1, 2 and 3 after the stop | Longest of calls 4 to 20 |
+|---|---|---|---|
+| Windows | 1 | 29.3 ms, 30.2 ms, 21.1 ms | 0.9 ms |
+| Windows | 2 | 34.7 ms, 41.6 ms, 33.8 ms | 1.1 ms |
+| Windows | 3 | 38.8 ms, 23.9 ms, 27.5 ms | 0.9 ms |
+| Linux (WSL 2) | 1 | 28.1 ms, 21.3 ms, 18.0 ms | 2.0 ms |
+| Linux (WSL 2) | 2 | 23.6 ms, 20.7 ms, 22.0 ms | 1.2 ms |
+| Linux (WSL 2) | 3 | 23.6 ms, 21.0 ms, 22.0 ms | 0.8 ms |
+
+One more run on each system counted all twenty calls after the stop: every call returned a lease tagged `LocalFallback`, 7 allowed and 13 limited. The local budget of 10 had already counted the 3 calls Redis allowed before the stop, so 7 were left. No call threw.
+
+**Measured:** when Redis stops, only the first three calls wait, for about the store timeout: 18 to 42 ms on Windows and Linux together, 28 ms at most on Linux. Every later call ends in about a millisecond or less. This page does not explain why the waits stop after exactly three calls; the circuit breaker opens only after five failures. Compare the previous section: without the library, every call waits about 5 seconds and then throws.
+
+Why a 20 ms timeout can take 40 ms: the library ends its wait with a timer, and a timer wakes only when the operating system lets it. A bare `Task.Delay(TimeSpan.FromMilliseconds(20))`, 200 times in a row, on the same machine and day:
+
+| Operating system | Median | 95th percentile | Longest |
+|---|---|---|---|
+| Windows | 28.1 ms | 35.3 ms | 38.6 ms |
+| Linux (WSL 2), three runs | 20.6 to 20.7 ms | 30.8 to 30.9 ms | 31.7 to 32.1 ms |
+
+On Linux, two of the three runs also had one delay that ended early (10.7 ms and 11.5 ms); this page does not explain why. The Windows result agrees with the note in [Store round trip](#store-round-trip). So the real wait is close to the `StoreTimeout`, not exactly it: usually longer by part of a timer tick, now and then a little shorter, and the difference is largest on Windows.
+
+What these runs do not show: a Redis that stays reachable but answers slowly (here Redis was stopped), and a Redis in a cloud network.
+
 ## RedisRateLimiting and the Retry-After value
 
 This section supports `01-concepts.md#retry-after`: does a healthy Redis limiter give a Retry-After value when it rejects?
@@ -112,7 +146,8 @@ Setup (2026-09-24, same machine, a script outside this repository): `RedisRateLi
 ## What was not measured
 
 - Server GC (`ServerGarbageCollection` was off for every run on this page).
-- Linux hosts (all runs above were on Windows).
+- Linux hosts, apart from the WSL 2 runs in [ResilientRateLimiting while Redis stops](#resilientratelimiting-while-redis-stops).
+- A Redis that is slow but still reachable (only a stopped Redis was measured).
 - TLS to a cloud-hosted Redis (all runs above used a local, unencrypted connection).
 - Sliding-window and token-bucket fallback limiters (the memory table above used a fixed-window fallback only).
 
