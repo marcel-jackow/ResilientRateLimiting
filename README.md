@@ -140,7 +140,7 @@ The `X-Client-Id` header keeps the sample short. It is not a production setup: t
 
 ## Status
 
-Version 0.1.0. The API may change before 1.0.
+Version 0.2.0. The API may change before 1.0.
 
 ## License
 
