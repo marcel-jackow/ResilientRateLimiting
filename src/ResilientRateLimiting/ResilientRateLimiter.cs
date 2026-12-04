@@ -29,8 +29,11 @@ public sealed class ResilientRateLimiter : RateLimiter
     private readonly StoreHealth _storeHealth;
     private readonly TimeSpan _recoveryTime;
     private readonly RetryAfterCalculator _retryAfter;
+    private readonly int _permitsBeforeRecovery;
+    private readonly Lock _fallbackPermitsLock = new();
+    private Queue<(long EnteredAt, int Permits)>? _fallbackPermits;
+    private long _fallbackPermitSum;
     private long _recoveryArmedAt = long.MinValue;
-    private long _lastFallbackAt = long.MinValue;
     private long _lastActivity;
     private int _released;
     private int _inFlight;
@@ -67,6 +70,7 @@ public sealed class ResilientRateLimiter : RateLimiter
         _lastActivity = _timeProvider.GetTimestamp();
         _storeHealth = storeHealth;
         _recoveryTime = options.FallbackRecoveryTime;
+        _permitsBeforeRecovery = options.FallbackPermitsBeforeRecovery;
         _retryAfter = new RetryAfterCalculator(options, storeHealth.Options.BreakDuration);
 
         // Built whenever a fallback was supplied, not only when it is consulted, so that a
@@ -155,7 +159,8 @@ public sealed class ResilientRateLimiter : RateLimiter
             }
             catch (Exception exception) when (_storeHealth.IsStoreFailure(exception))
             {
-                Interlocked.Exchange(ref _lastFallbackAt, _timeProvider.GetTimestamp());
+                // Taken before the fallback is awaited, so a request still in flight when recovery starts is not counted.
+                var enteredAt = _timeProvider.GetTimestamp();
 
                 ResilientRateLimiterMetrics.Shared.RecordStoreFailure(_options, exception);
                 _storeHealth.ReportFirstOccurrence(exception);
@@ -166,6 +171,11 @@ public sealed class ResilientRateLimiter : RateLimiter
                     : await FallbackAsync(permitCount, cancellationToken).ConfigureAwait(false);
 
                 RecordActivity();
+
+                if (IsWarmFallback && served.IsAcquired && served.Source == LeaseSource.LocalFallback)
+                {
+                    RecordFallbackPermits(enteredAt, permitCount);
+                }
 
                 ResilientRateLimiterMetrics.Shared.RecordLease(_options, served.Source, served.IsAcquired);
 
@@ -269,22 +279,65 @@ public sealed class ResilientRateLimiter : RateLimiter
         return armedAt != long.MinValue && _timeProvider.GetElapsedTime(armedAt) < _recoveryTime;
     }
 
-    /// <summary>Opens recovery mode when a call succeeds after a fallback within the last recovery time. The claim is consumed atomically, so one outage arms one window.</summary>
+    /// <summary>Notes permits the fallback let through. Ignored when the request entered the fallback before recovery last started.</summary>
+    private void RecordFallbackPermits(long enteredAt, int permitCount)
+    {
+        if (permitCount <= 0)
+        {
+            return;
+        }
+
+        lock (_fallbackPermitsLock)
+        {
+            if (enteredAt <= Interlocked.Read(ref _recoveryArmedAt))
+            {
+                return;
+            }
+
+            _fallbackPermits ??= new Queue<(long EnteredAt, int Permits)>();
+            DropExpiredFallbackPermits(_fallbackPermits);
+            _fallbackPermits.Enqueue((enteredAt, permitCount));
+            Interlocked.Exchange(ref _fallbackPermitSum, _fallbackPermitSum + permitCount);
+        }
+    }
+
+    /// <summary>Opens recovery mode when the store answers and the fallback let through at least <see cref="ResilientRateLimiterOptions.FallbackPermitsBeforeRecovery"/> permits within the last recovery time. Arming clears the record, so one outage arms one window.</summary>
+    /// <remarks>Runs on every store answer, so it takes no lock while nothing is recorded.</remarks>
     private void ArmRecovery()
     {
-        if (!IsWarmFallback)
+        if (!IsWarmFallback || Interlocked.Read(ref _fallbackPermitSum) == 0)
         {
             return;
         }
 
-        var fellBackAt = Interlocked.Exchange(ref _lastFallbackAt, long.MinValue);
-
-        if (fellBackAt == long.MinValue || _timeProvider.GetElapsedTime(fellBackAt) >= _recoveryTime)
+        lock (_fallbackPermitsLock)
         {
-            return;
-        }
+            if (_fallbackPermits is not { } permits)
+            {
+                return;
+            }
 
-        Interlocked.Exchange(ref _recoveryArmedAt, _timeProvider.GetTimestamp());
+            DropExpiredFallbackPermits(permits);
+
+            if (_fallbackPermitSum < _permitsBeforeRecovery)
+            {
+                return;
+            }
+
+            Interlocked.Exchange(ref _recoveryArmedAt, _timeProvider.GetTimestamp());
+            permits.Clear();
+            Interlocked.Exchange(ref _fallbackPermitSum, 0);
+        }
+    }
+
+    /// <summary>Caller holds the lock.</summary>
+    private void DropExpiredFallbackPermits(Queue<(long EnteredAt, int Permits)> permits)
+    {
+        while (permits.TryPeek(out var oldest) && _timeProvider.GetElapsedTime(oldest.EnteredAt) >= _recoveryTime)
+        {
+            permits.Dequeue();
+            Interlocked.Exchange(ref _fallbackPermitSum, _fallbackPermitSum - oldest.Permits);
+        }
     }
 
     /// <summary>Mirrors an admitted request in the local counter and discards the answer.</summary>

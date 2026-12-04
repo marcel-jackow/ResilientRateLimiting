@@ -12,6 +12,7 @@ public class ChainedRecoveryTests
     {
         FallbackRecoveryTime = TimeSpan.FromMinutes(1),
         FailureBehavior = behavior,
+        FallbackPermitsBeforeRecovery = 1,
     };
 
     private static StoreHealthOptions StoreOptions() => new()
