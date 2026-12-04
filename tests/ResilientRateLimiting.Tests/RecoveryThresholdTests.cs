@@ -398,7 +398,7 @@ public class RecoveryThresholdTests
     }
 
     [Fact]
-    public async Task A_fallback_that_entered_one_recovery_time_ago_is_not_counted()
+    public async Task A_slow_fallback_counts_from_when_it_was_allowed()
     {
         var clock = new FakeTimeProvider();
         using var primary = new FakeRateLimiter();
@@ -416,11 +416,8 @@ public class RecoveryThresholdTests
             await Task.Delay(1, cancellationToken);
         }
 
-        clock.Advance(TimeSpan.FromSeconds(9));
-        await AllowedFallback(limiter, primary);
-
-        // Completes at 10 s, recorded after the younger permit from 9 s.
-        clock.Advance(TimeSpan.FromSeconds(1));
+        // Allowed at 5 s.
+        clock.Advance(TimeSpan.FromSeconds(5));
         hang.SetResult();
 
         using (var late = await slow)
@@ -429,10 +426,15 @@ public class RecoveryThresholdTests
             Assert.Equal(LeaseSource.LocalFallback, SourceOf(late));
         }
 
+        // At 11 s its entry time is older than one recovery time, but the permit it let through is not.
+        clock.Advance(TimeSpan.FromSeconds(6));
+        await AllowedFallback(limiter, primary);
+
+        clock.Advance(TimeSpan.FromSeconds(1));
         await StoreAnswer(limiter);
 
         fallback.Open = false;
-        Assert.False(await InRecovery(limiter, primary));
+        Assert.True(await InRecovery(limiter, primary));
     }
 
     /// <summary>Grants any permit count while open and refuses every one while shut, so permit sums can pass <see cref="int.MaxValue"/>. Can hold one call until the test releases it.</summary>

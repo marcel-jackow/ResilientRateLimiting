@@ -31,7 +31,7 @@ public sealed class ResilientRateLimiter : RateLimiter
     private readonly RetryAfterCalculator _retryAfter;
     private readonly int _permitsBeforeRecovery;
     private readonly Lock _fallbackPermitsLock = new();
-    private Queue<(long EnteredAt, int Permits)>? _fallbackPermits;
+    private Queue<(long AllowedAt, int Permits)>? _fallbackPermits;
     private long _fallbackPermitSum;
     private long _recoveryArmedAt = long.MinValue;
     private long _lastActivity;
@@ -279,10 +279,10 @@ public sealed class ResilientRateLimiter : RateLimiter
         return armedAt != long.MinValue && _timeProvider.GetElapsedTime(armedAt) < _recoveryTime;
     }
 
-    /// <summary>Notes permits the fallback let through. Ignored when the request entered the fallback before recovery last started, or longer ago than the recovery time.</summary>
+    /// <summary>Notes permits the fallback let through, timed when they were allowed, so the record stays in time order. Ignored when the request entered the fallback before recovery last started.</summary>
     private void RecordFallbackPermits(long enteredAt, int permitCount)
     {
-        if (permitCount <= 0 || _timeProvider.GetElapsedTime(enteredAt) >= _recoveryTime)
+        if (permitCount <= 0)
         {
             return;
         }
@@ -295,17 +295,17 @@ public sealed class ResilientRateLimiter : RateLimiter
             }
 
             DropExpiredFallbackPermits();
-            _fallbackPermits ??= new Queue<(long EnteredAt, int Permits)>();
-            _fallbackPermits.Enqueue((enteredAt, permitCount));
+            _fallbackPermits ??= new Queue<(long AllowedAt, int Permits)>();
+            _fallbackPermits.Enqueue((_timeProvider.GetTimestamp(), permitCount));
             Interlocked.Exchange(ref _fallbackPermitSum, _fallbackPermitSum + permitCount);
         }
     }
 
     /// <summary>Opens recovery mode when the store answers and the fallback let through at least <see cref="ResilientRateLimiterOptions.FallbackPermitsBeforeRecovery"/> permits within the last recovery time. Arming clears the record, so one outage arms one window.</summary>
-    /// <remarks>Runs on every store answer, so it takes no lock while nothing is recorded.</remarks>
+    /// <remarks>Runs on every store answer, so it takes no lock while the record is below the threshold: dropping old permits only lowers the sum.</remarks>
     private void ArmRecovery()
     {
-        if (!IsWarmFallback || Interlocked.Read(ref _fallbackPermitSum) == 0)
+        if (!IsWarmFallback || Interlocked.Read(ref _fallbackPermitSum) < _permitsBeforeRecovery)
         {
             return;
         }
@@ -333,7 +333,7 @@ public sealed class ResilientRateLimiter : RateLimiter
             return;
         }
 
-        while (permits.TryPeek(out var oldest) && _timeProvider.GetElapsedTime(oldest.EnteredAt) >= _recoveryTime)
+        while (permits.TryPeek(out var oldest) && _timeProvider.GetElapsedTime(oldest.AllowedAt) >= _recoveryTime)
         {
             permits.Dequeue();
             Interlocked.Exchange(ref _fallbackPermitSum, _fallbackPermitSum - oldest.Permits);
