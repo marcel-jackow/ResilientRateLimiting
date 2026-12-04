@@ -14,7 +14,7 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <IncludeSymbols>true</IncludeSymbols>
     <SymbolPackageFormat>snupkg</SymbolPackageFormat>
-    <VersionPrefix>0.1.0</VersionPrefix>
+    <VersionPrefix>0.2.0</VersionPrefix>
     <PackageId>$(MSBuildProjectName)</PackageId>
     <PackageProjectUrl>https://github.com/marcel-jackow/ResilientRateLimiting</PackageProjectUrl>
     <RepositoryUrl>https://github.com/marcel-jackow/ResilientRateLimiting</RepositoryUrl>
